@@ -1,0 +1,157 @@
+version: '3.8'
+
+services:
+  # MySQL Database Server
+  mysql:
+    image: mysql:8.0
+    container_name: sadop-mysql
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: sadop_root_password
+      MYSQL_DATABASE: sadop_db
+      MYSQL_USER: sadop_user
+      MYSQL_PASSWORD: sadop_password
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d
+      - ./docker/mysql/conf:/etc/mysql/conf.d
+    networks:
+      - sadop-network
+    command:
+      - --slow-query-log=1
+      - --slow-query-log-file=/var/log/mysql/slow-query.log
+      - --long-query-time=1
+      - --log-queries-not-using-indexes=1
+      - --performance-schema=ON
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      timeout: 20s
+      retries: 10
+
+  # MySQL Sandbox (for RL training)
+  mysql-sandbox:
+    image: mysql:8.0
+    container_name: sadop-mysql-sandbox
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: sadop_sandbox_password
+      MYSQL_DATABASE: sadop_sandbox_db
+      MYSQL_USER: sadop_sandbox_user
+      MYSQL_PASSWORD: sadop_sandbox_password
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_sandbox_data:/var/lib/mysql
+    networks:
+      - sadop-network
+    command:
+      - --slow-query-log=1
+      - --performance-schema=ON
+
+  # Prometheus (Monitoring)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: sadop-prometheus
+    restart: always
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./docker/prometheus:/etc/prometheus
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - sadop-network
+
+  # Grafana (Visualization)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: sadop-grafana
+    restart: always
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: sadop_admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./docker/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./docker/grafana/datasources:/etc/grafana/provisioning/datasources
+    networks:
+      - sadop-network
+    depends_on:
+      - prometheus
+
+  # MySQL Exporter (for Prometheus)
+  mysql-exporter:
+    image: prom/mysqld-exporter:latest
+    container_name: sadop-mysql-exporter
+    restart: always
+    ports:
+      - "9104:9104"
+    environment:
+      DATA_SOURCE_NAME: "sadop_user:sadop_password@(mysql:3306)/sadop_db"
+    networks:
+      - sadop-network
+    depends_on:
+      - mysql
+
+  # Jupyter Notebook (for experimentation)
+  jupyter:
+    build:
+      context: ./docker/jupyter
+      dockerfile: Dockerfile
+    container_name: sadop-jupyter
+    restart: always
+    ports:
+      - "8888:8888"
+    volumes:
+      - ./notebooks:/home/jovyan/work
+      - ./src:/home/jovyan/src
+      - ./data:/home/jovyan/data
+      - ./models:/home/jovyan/models
+    environment:
+      JUPYTER_ENABLE_LAB: "yes"
+    networks:
+      - sadop-network
+    depends_on:
+      - mysql
+
+  # SADOP API (FastAPI)
+  sadop-api:
+    build:
+      context: .
+      dockerfile: docker/api/Dockerfile
+    container_name: sadop-api
+    restart: always
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./src:/app/src
+      - ./models:/app/models
+      - ./configs:/app/configs
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: sadop_db
+      MYSQL_USER: sadop_user
+      MYSQL_PASSWORD: sadop_password
+    networks:
+      - sadop-network
+    depends_on:
+      mysql:
+        condition: service_healthy
+    command: uvicorn src.llm_interface.app:app --host 0.0.0.0 --port 8000 --reload
+
+volumes:
+  mysql_data:
+  mysql_sandbox_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  sadop-network:
+    driver: bridge
